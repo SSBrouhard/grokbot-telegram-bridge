@@ -1178,3 +1178,49 @@ test("routes ambiguous prompt output only to the configured mirror", async () =>
   assert.match(harness.sent[0].text, /^Grok update/);
   assert.equal(harness.sent[0].options.replyToMessageId, undefined);
 });
+
+test("rechecks both allowlists before resuming an interrupted Telegram reply", async () => {
+  for (const revoke of ["user", "chat", "legacy", "neither"]) {
+    const { bridge, telegram, grok, state, sent } = mirrorHarness({ configured: false });
+    grok.sendPrompt = async () => {};
+    const send = telegram.sendMessage;
+    telegram.sendMessage = async () => { throw new Error("offline"); };
+    await assert.rejects(bridge.handleUpdate(command("Question", 7, 88)), /offline/);
+    telegram.sendMessage = send;
+    if (revoke === "user") bridge.allowedUserIds.delete(7);
+    if (revoke === "chat") bridge.allowedChatIds.delete(88);
+    if (revoke === "legacy") delete state.getPromptContext("chief", "telegram:1:88:10").userId;
+
+    await bridge.pollDesktopMirrorOnce();
+
+    assert.deepEqual(sent.map(({ chatId }) => chatId), revoke === "neither" ? [88] : [], revoke);
+    assert.equal(state.promptContexts.size, 0);
+    assert.equal(state.deliveries.size, 0);
+  }
+});
+
+test("a changed mirror pair cannot resume approval cards or replies for the old pair", async () => {
+  const { bridge, grok, state, transcripts, sent } = mirrorHarness();
+  const token = "abcdefghijklmnopqrstuvwx";
+  const clientNonce = `telegram:widget:${token}:0`;
+  await state.setApproval(token, {
+    type: "routine-widget", agentId: "chief", entryId: "choice", chatId: 88, userId: 7,
+    messageId: 55, submissionIntent: true, clientNonce, expiresAt: Date.now() + 60_000,
+  });
+  transcripts.get("chief").push({
+    id: "widget-prompt", kind: "message", clientNonce, message: { type: "text", content: "Continue" },
+  });
+  grok.waitForReply = async (_agentId, _nonce, options) => {
+    await options.onApproval?.({
+      id: "permission",
+      message: { type: "local-tool-permission", ask: { requestId: "request", action: "Read" } },
+    });
+    return { messageId: "final", text: "Old pair reply" };
+  };
+
+  await bridge.pollDesktopMirrorOnce();
+
+  assert.deepEqual(sent, []);
+  assert.equal(state.getMirrorCursor("chief").entryId, "final");
+  assert.equal(state.getApproval(token).replyDelivered, true);
+});

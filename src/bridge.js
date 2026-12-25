@@ -208,6 +208,16 @@ export class Bridge {
     return this.isAuthorized({ chat: callback?.message?.chat, from: callback?.from });
   }
 
+  isAuthorizedDestination(context) {
+    if (!this.allowedChatIds.has(context.chatId) || !this.allowedUserIds.has(context.userId)) {
+      return false;
+    }
+    if (context.origin === "desktop" || ROUTINE_WIDGET_NONCE.test(context.clientNonce)) {
+      return context.chatId === this.mirrorChatId && context.userId === this.mirrorUserId;
+    }
+    return context.origin === "telegram";
+  }
+
   resolveAgent(chatId, agents) {
     const selectedId = this.state.getAgent(chatId);
     if (selectedId) {
@@ -508,6 +518,7 @@ export class Bridge {
       contextKey: clientNonce,
       clientNonce,
       origin: "telegram",
+      userId: message.from.id,
       chatId,
       replyToMessageId: message.message_id,
       awaitingCompletion: true,
@@ -726,6 +737,7 @@ export class Bridge {
       clientNonce,
       promptEntryId: promptEntry.id,
       origin: "desktop",
+      userId: this.mirrorUserId,
       chatId: this.mirrorChatId,
       replyToMessageId: mirroredPrompt.message_id,
       awaitingCompletion: true,
@@ -871,11 +883,11 @@ export class Bridge {
           ? "Grok produced an update that Telegram cannot render safely. Open Grok Bot to view it."
           : undefined;
       const deliveryKey = `prompt:${agent.id}:${promptEntry.id}:${entry.id}`;
-      const canDeliver = provenReply || this.isMirrorConfigured();
+      const canDeliver = provenReply ? this.isAuthorizedDestination(context) : this.isMirrorConfigured();
       if (!alreadyDelivered && canDeliver) {
         await this.deliverTelegramParts({
           deliveryKey,
-          chatId: provenReply ? context.chatId ?? this.mirrorChatId : this.mirrorChatId,
+          chatId: provenReply ? context.chatId : this.mirrorChatId,
           agentId: agent.id,
           text,
           attachments: reply.attachments,
@@ -888,7 +900,11 @@ export class Bridge {
         await this.state.deleteDeliveryProgress?.(deliveryKey);
         delivered += 1;
       }
-      if (advanceCursor && canDeliver) await this.state.setMirrorCursor(agent.id, entry.id);
+      // Retire a revoked destination without forwarding its reply as a new mirror update.
+      if (provenReply && !canDeliver && this.state.getDeliveryProgress?.(deliveryKey)) {
+        await this.state.deleteDeliveryProgress(deliveryKey);
+      }
+      if (advanceCursor && (canDeliver || provenReply)) await this.state.setMirrorCursor(agent.id, entry.id);
       if (entry.id === context.completionEntryId) {
         await this.retirePromptTurn(agent.id, contextKey, entry.id);
         break;
@@ -975,11 +991,11 @@ export class Bridge {
       await this.waitForOwnedReply(agent.id, clientNonce, {
         ...options,
         promptEntryId: context.promptEntryId ?? promptEntry.id,
-        onApproval: (entry) => this.sendApproval(context.chatId ?? this.mirrorChatId, agent.id, entry, {
+        onApproval: this.isAuthorizedDestination(context) ? (entry) => this.sendApproval(context.chatId, agent.id, entry, {
           ...options,
           approvalUserId: this.mirrorUserId,
           replyToMessageId: context.replyToMessageId,
-        }),
+        }) : undefined,
       }, advanceCursor && this.mirrorEnabled(), contextKey);
     }
     const completed = this.state.getPromptContext?.(agent.id, contextKey) ?? context;
@@ -1184,6 +1200,7 @@ export class Bridge {
           clientNonce: widget.clientNonce,
           promptEntryId: promptEntry.id,
           origin: "telegram",
+          userId: widget.userId,
           chatId: widget.chatId,
           replyToMessageId: widget.messageId,
           awaitingCompletion: false,
@@ -1202,6 +1219,7 @@ export class Bridge {
         contextKey: widget.clientNonce,
         clientNonce: widget.clientNonce,
         origin: "telegram",
+        userId: widget.userId,
         chatId: widget.chatId,
         replyToMessageId: widget.messageId,
         awaitingCompletion: true,
