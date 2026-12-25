@@ -20,7 +20,7 @@ The bridge runs **inside Grok Bot's remote computer**, long-polls Telegram over 
 | **Access** | Private chats matching **both** user and chat allowlists |
 | **Network** | Outbound Telegram Bot API + loopback Sand gateway; no inbound ports |
 | **Runtime** | Node.js 20.6+ with zero registry dependencies — **no `npm install`** |
-| **Delivery** | Durable state with at-least-once delivery semantics |
+| **Delivery** | Durable reply checkpoints. See [delivery limitations](#limitations) for crash behavior. |
 | **Media** | Text, photos, voice, audio, video, and files; 20 MB Bot API cap |
 
 > [!CAUTION]
@@ -210,7 +210,7 @@ Logs are `bridge.log` next to the process. They include operational errors and o
 | Network | No Tailscale or laptop proxy is required or provided. |
 | Desktop-only UI | Chat Settings, General Settings, and Usage & Billing stay in the Grok desktop UI. |
 | Plugin mentions | Account-plugin `@` mentions cannot be built from the current gateway. |
-| Telegram delivery | A crash can redeliver an update. A reply can also repeat if Telegram accepted it just before the process died. |
+| Telegram delivery | Redelivered prompts are skipped while their nonce is pending or among the last 200 retired turns. A crash before the prompt is recorded can still duplicate it. Polling can acknowledge queued updates before handling finishes, so a shutdown can lose queued work. Replies may repeat after an interrupted save. |
 | Desktop mirroring | Also at-least-once: cursors advance after each delivered transcript entry, with multipart progress checkpointed before and during sending. A crash after Telegram accepts a part but before its checkpoint is saved can still duplicate that part. |
 | Gateway transcript | The shape is unofficial. Optional desktop prompt text and attachment fields are read only when present; otherwise the bridge sends an explicit unavailable-content notice. |
 

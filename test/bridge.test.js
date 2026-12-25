@@ -1,3 +1,7 @@
+import { JsonStateStore } from "../src/state.js";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { mkdtemp, rm } from "node:fs/promises";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -420,4 +424,32 @@ test("does not reopen a resolved approval when Telegram confirmation fails", asy
     await bridge.handleCallbackQuery(update);
     assert.equal(resolutions, 1);
   }
+});
+
+test("a replay after restart never resubmits a recorded prompt to a newly selected agent", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "replay-"));
+  t.after(() => rm(dir, { recursive: true }));
+  const { bridge, prompts } = makeHarness();
+  const filename = join(dir, "state.json");
+  const request = update("Question", { message_id: 70 });
+  bridge.state = new JsonStateStore(filename);
+  await bridge.state.load();
+  await bridge.handleUpdate(request);
+  assert.equal(prompts.length, 1);
+
+  bridge.state = new JsonStateStore(filename);
+  await bridge.state.load();
+  await bridge.state.setAgent(99, "research");
+  await bridge.handleUpdate(request);
+  assert.equal(prompts.length, 1);
+
+  await bridge.state.setPromptContext("chief", "telegram:11:99:70", {
+    origin: "telegram", chatId: 99, userId: 42, awaitingCompletion: true,
+  });
+  await bridge.handleUpdate({ ...request, update_id: 11 });
+  assert.equal(prompts.length, 1);
+
+  await bridge.handleUpdate({ ...request, update_id: 12 });
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts.at(-1)[0], "research");
 });

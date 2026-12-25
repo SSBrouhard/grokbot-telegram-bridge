@@ -337,6 +337,8 @@ export class Bridge {
     const message = update?.message;
     if (!this.isAuthorized(message)) return;
     const chatId = message.chat.id;
+    const clientNonce = `telegram:${update.update_id}:${chatId}:${message.message_id ?? 0}`;
+    if (this.state.hasRecordedPrompt?.(clientNonce)) return;
     const incomingAttachments = messageAttachments(message);
     const messageText = typeof message.text === "string" ? message.text : message.caption;
     if ((!messageText || !messageText.trim()) && incomingAttachments.length === 0) {
@@ -508,7 +510,6 @@ export class Bridge {
       attachmentPaths.push(await this.grok.uploadAttachment(agent.id, filename, downloaded.bytes, options));
       attachmentNames.push(filename);
     }
-    const clientNonce = `telegram:${update.update_id}:${chatId}:${message.message_id ?? 0}`;
     await this.grok.sendPrompt(agent.id, text, clientNonce, {
       ...options,
       attachmentPaths,
