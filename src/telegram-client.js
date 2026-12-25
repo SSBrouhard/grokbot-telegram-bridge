@@ -1,4 +1,4 @@
-import { markdownToTelegramHtml } from "./telegram-format.js";
+import { markdownToTelegramHtml, telegramSlice } from "./telegram-format.js";
 
 const TELEGRAM_TEXT_LIMIT = 4_096;
 const TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024;
@@ -6,7 +6,13 @@ const TELEGRAM_UPLOAD_LIMIT = 20 * 1024 * 1024;
 
 function chunks(text, limit = 4_000) {
   const parts = [];
-  for (let start = 0; start < text.length; start += limit) parts.push(text.slice(start, start + limit));
+  if (!Number.isSafeInteger(limit) || limit <= 0) throw new RangeError("Invalid message limit");
+  for (let start = 0; start < text.length;) {
+    const part = telegramSlice(text, limit, start);
+    if (!part) throw new RangeError("Message limit cannot fit a Unicode character");
+    parts.push(part);
+    start += part.length;
+  }
   return parts.length ? parts : [""];
 }
 
@@ -158,7 +164,7 @@ export class TelegramClient {
     const form = new FormData();
     form.set("chat_id", String(chatId));
     form.set(field, new Blob([attachment.bytes]), filename);
-    if (attachment.caption) form.set("caption", attachment.caption.slice(0, 1_024));
+    if (attachment.caption) form.set("caption", telegramSlice(attachment.caption, 1_024));
     if (options.replyToMessageId) {
       form.set("reply_parameters", JSON.stringify({
         message_id: options.replyToMessageId,

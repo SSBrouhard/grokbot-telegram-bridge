@@ -1,3 +1,4 @@
+import { telegramSlice } from "./telegram-format.js";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isTopLevelPromptEntry } from "./grok-client.js";
@@ -74,7 +75,7 @@ function telegramSafeRoutineWidget(entry) {
     if (typeof option?.label !== "string" || !option.label.trim()) return undefined;
     if (typeof option?.value !== "string" || !option.value.trim()) return undefined;
     choices.push({
-      label: option.label.trim().slice(0, 64),
+      label: telegramSlice(option.label.trim(), 64),
       value: option.value,
     });
   }

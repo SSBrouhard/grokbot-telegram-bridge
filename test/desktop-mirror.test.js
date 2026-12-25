@@ -1224,3 +1224,13 @@ test("a changed mirror pair cannot resume approval cards or replies for the old 
   assert.equal(state.getMirrorCursor("chief").entryId, "final");
   assert.equal(state.getApproval(token).replyDelivered, true);
 });
+
+test("does not split a Unicode character at a button label limit", async () => {
+  const harness = mirrorHarness();
+  const entry = safeRoutineWidget();
+  const prefix = "a".repeat(63);
+  entry.message.widget.options[0].label = prefix + "🧭";
+  harness.transcripts.get("chief").push(entry);
+  await harness.bridge.pollDesktopMirrorOnce();
+  assert.equal(harness.sent[0].options.inlineKeyboard[0][0].text, prefix);
+});
