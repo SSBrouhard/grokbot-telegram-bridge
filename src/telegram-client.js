@@ -77,6 +77,12 @@ export class TelegramClient {
     const replyMarkup = options.inlineKeyboard
       ? { reply_markup: { inline_keyboard: options.inlineKeyboard } }
       : {};
+    // A decision card must show literal commands and labels, including Markdown syntax.
+    if (options.inlineKeyboard) {
+      return this.call("sendMessage", {
+        chat_id: chatId, text, ...reply, ...replyMarkup, link_preview_options: { is_disabled: true },
+      }, 35_000, options);
+    }
     try {
       return await this.call("sendMessage", {
         chat_id: chatId,
