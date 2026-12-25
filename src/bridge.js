@@ -764,11 +764,14 @@ export class Bridge {
   }
 
   async runDesktopMirror(options = {}) {
-    if (!this.isMirrorConfigured()) return;
     let consecutiveFailures = 0;
     while (!options.signal?.aborted) {
       try {
-        await this.pollDesktopMirrorOnce(options);
+        // Without a mirror, only proven completions can be delivered. Stay local while idle.
+        if (this.isMirrorConfigured() || this.state.listPromptContextAgentIds().some((agentId) =>
+          this.state.listPromptContexts(agentId).some((context) => context.completionEntryId))) {
+          await this.pollDesktopMirrorOnce(options);
+        }
         consecutiveFailures = 0;
       } catch (error) {
         if (options.signal?.aborted || error.name === "AbortError") break;

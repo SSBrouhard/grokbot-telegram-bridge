@@ -1234,3 +1234,24 @@ test("does not split a Unicode character at a button label limit", async () => {
   await harness.bridge.pollDesktopMirrorOnce();
   assert.equal(harness.sent[0].options.inlineKeyboard[0][0].text, prefix);
 });
+
+test("the background loop retries a failed direct reply without a configured mirror", async () => {
+  const { bridge, grok, telegram, sent, state } = mirrorHarness({ configured: false });
+  const controller = new AbortController();
+  const send = telegram.sendMessage;
+  grok.sendPrompt = async () => {};
+  telegram.sendMessage = async () => { throw new Error("offline"); };
+  await assert.rejects(bridge.handleUpdate(command("Question", 7, 88)), /offline/);
+  telegram.sendMessage = async (...args) => {
+    controller.abort();
+    return send(...args);
+  };
+  const timer = setTimeout(() => controller.abort(), 1_000);
+  try {
+    await bridge.runDesktopMirror({ signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+  assert.deepEqual(sent.map(({ chatId, text }) => [chatId, text]), [[88, "Finished."]]);
+  assert.equal(state.promptContexts.size, 0);
+});
