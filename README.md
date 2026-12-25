@@ -210,7 +210,7 @@ Logs are `bridge.log` next to the process. They include operational errors and o
 | Network | No Tailscale or laptop proxy is required or provided. |
 | Desktop-only UI | Chat Settings, General Settings, and Usage & Billing stay in the Grok desktop UI. |
 | Plugin mentions | Account-plugin `@` mentions cannot be built from the current gateway. |
-| Telegram delivery | Redelivered prompts are skipped while their nonce is pending or among the last 200 retired turns. A crash before the prompt is recorded can still duplicate it. Polling can acknowledge queued updates before handling finishes, so a shutdown can lose queued work. Replies may repeat after an interrupted save. |
+| Telegram delivery | If Telegram redelivers an unfinished prompt after a restart, the bridge resumes waiting on the original agent. It skips resubmission for pending prompts and the last 200 retired turns. Without a mirror or redelivery, an unfinished reply can be lost. A crash before the prompt is recorded can still duplicate it. Polling can acknowledge queued updates before handling finishes, so a shutdown can lose queued work. Replies may repeat after an interrupted save. |
 | Desktop mirroring | Also at-least-once: cursors advance after each delivered transcript entry, with multipart progress checkpointed before and during sending. A crash after Telegram accepts a part but before its checkpoint is saved can still duplicate that part. |
 | Gateway transcript | The shape is unofficial. Optional desktop prompt text and attachment fields are read only when present; otherwise the bridge sends an explicit unavailable-content notice. |
 

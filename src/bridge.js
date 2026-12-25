@@ -338,7 +338,17 @@ export class Bridge {
     if (!this.isAuthorized(message)) return;
     const chatId = message.chat.id;
     const clientNonce = `telegram:${update.update_id}:${chatId}:${message.message_id ?? 0}`;
-    if (this.state.hasRecordedPrompt?.(clientNonce)) return;
+    const recorded = this.state.findRecordedPrompt?.(clientNonce);
+    if (recorded) {
+      const { agentId, context } = recorded;
+      if (!context || context.awaitingCompletion || context.completionEntryId) return;
+      if (context.origin !== "telegram" || context.chatId !== chatId
+        || (context.userId !== undefined && context.userId !== message.from.id)
+        || (context.replyToMessageId !== undefined && context.replyToMessageId !== message.message_id)
+        || (context.contextKey !== undefined && context.contextKey !== clientNonce)
+        || (context.clientNonce !== undefined && context.clientNonce !== clientNonce)) return;
+      return this.finishTelegramPrompt({ id: agentId }, clientNonce, message, options, context);
+    }
     const incomingAttachments = messageAttachments(message);
     const messageText = typeof message.text === "string" ? message.text : message.caption;
     if ((!messageText || !messageText.trim()) && incomingAttachments.length === 0) {
@@ -516,7 +526,13 @@ export class Bridge {
       attachmentNames,
       richText,
     });
+    await this.finishTelegramPrompt(agent, clientNonce, message, options);
+  }
+
+  async finishTelegramPrompt(agent, clientNonce, message, options, saved = {}) {
+    const chatId = message.chat.id;
     await this.state.setPromptContext(agent.id, clientNonce, {
+      ...saved,
       contextKey: clientNonce,
       clientNonce,
       origin: "telegram",
@@ -533,6 +549,10 @@ export class Bridge {
         replyToMessageId: message.message_id,
       }),
     }, this.mirrorEnabled() && chatId === this.mirrorChatId);
+    if (!agent.name && this.isMirrorConfigured()) {
+      const agents = await this.grok.listAgents(options);
+      agent = agents.find((candidate) => candidate.id === agent.id) ?? { id: agent.id, name: "Grok" };
+    }
     await this.deliverPromptContextThroughOwner(agent, clientNonce, options);
     await this.telegram.setMessageReaction?.(chatId, message.message_id, "✅", options).catch(() => {});
   }

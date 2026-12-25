@@ -117,17 +117,22 @@ export class JsonStateStore {
     return true;
   }
 
-  hasRecordedPrompt(clientNonce) {
+  findRecordedPrompt(clientNonce) {
     // The selected agent may have changed since this Telegram update was accepted.
-    for (const records of [this.promptContexts, this.retiredPromptTurns]) {
+    for (const records of [this.retiredPromptTurns, this.promptContexts]) {
       for (const key of Object.keys(records)) {
         try {
           const pair = JSON.parse(key);
-          if (Array.isArray(pair) && pair[1] === clientNonce) return true;
+          if (Array.isArray(pair) && pair[1] === clientNonce) {
+            return {
+              agentId: pair[0],
+              context: records === this.promptContexts ? records[key] : undefined,
+            };
+          }
         } catch {}
       }
     }
-    return false;
+    return undefined;
   }
 
   getPromptContext(agentId, clientNonce) {

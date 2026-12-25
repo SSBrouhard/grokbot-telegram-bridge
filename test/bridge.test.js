@@ -426,30 +426,65 @@ test("does not reopen a resolved approval when Telegram confirmation fails", asy
   }
 });
 
-test("a replay after restart never resubmits a recorded prompt to a newly selected agent", async (t) => {
+test("a replay after restart delivers one reply without resubmitting to the newly selected agent", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "replay-"));
   t.after(() => rm(dir, { recursive: true }));
-  const { bridge, prompts } = makeHarness();
+  const { bridge, grok, prompts, waits, sent, sentOptions } = makeHarness();
   const filename = join(dir, "state.json");
   const request = update("Question", { message_id: 70 });
   bridge.state = new JsonStateStore(filename);
   await bridge.state.load();
-  await bridge.handleUpdate(request);
+  const waitForReply = grok.waitForReply;
+  grok.waitForReply = async () => { throw new DOMException("Stopped", "AbortError"); };
+  await assert.rejects(bridge.handleUpdate(request), { name: "AbortError" });
   assert.equal(prompts.length, 1);
+  assert.deepEqual(sent, []);
 
   bridge.state = new JsonStateStore(filename);
   await bridge.state.load();
   await bridge.state.setAgent(99, "research");
+  grok.waitForReply = waitForReply;
   await bridge.handleUpdate(request);
   assert.equal(prompts.length, 1);
+  assert.deepEqual(sent, [{ chatId: 99, text: "Finished." }]);
+  assert.equal(sentOptions[0].replyToMessageId, 70);
+  assert.deepEqual(waits[0].slice(0, 2), ["chief", "telegram:10:99:70"]);
 
+  bridge.state = new JsonStateStore(filename);
+  await bridge.state.load();
+  await bridge.handleUpdate(request);
   await bridge.state.setPromptContext("chief", "telegram:11:99:70", {
     origin: "telegram", chatId: 99, userId: 42, awaitingCompletion: true,
   });
   await bridge.handleUpdate({ ...request, update_id: 11 });
   assert.equal(prompts.length, 1);
+  assert.equal(waits.length, 1);
+  assert.equal(sent.length, 1);
 
   await bridge.handleUpdate({ ...request, update_id: 12 });
   assert.equal(prompts.length, 2);
   assert.equal(prompts.at(-1)[0], "research");
+});
+
+test("a replay can supply a missing sender but cannot replace a different allowed sender", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "replay-"));
+  t.after(() => rm(dir, { recursive: true }));
+  const { bridge, prompts, waits, sent } = makeHarness();
+  bridge.allowedUserIds.add(7);
+  bridge.state = new JsonStateStore(join(dir, "state.json"));
+  await bridge.state.load();
+  const clientNonce = "telegram:10:99:70";
+  await bridge.state.setPromptContext("chief", clientNonce, {
+    clientNonce, origin: "telegram", chatId: 99, userId: 7, replyToMessageId: 70,
+  });
+  await bridge.handleUpdate(update("Question", { message_id: 70 }));
+  assert.equal(bridge.state.getPromptContext("chief", clientNonce).userId, 7);
+  assert.deepEqual([prompts.length, waits.length, sent.length], [0, 0, 0]);
+
+  await bridge.state.setPromptContext("chief", clientNonce, {
+    clientNonce, origin: "telegram", chatId: 99, replyToMessageId: 70,
+  });
+  await bridge.handleUpdate(update("Question", { message_id: 70 }));
+  assert.equal(prompts.length, 0);
+  assert.deepEqual(sent, [{ chatId: 99, text: "Finished." }]);
 });
