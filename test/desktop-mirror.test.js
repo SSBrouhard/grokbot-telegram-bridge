@@ -1302,3 +1302,29 @@ test("an upgraded routine choice recovers its approval and reply only from the m
     assert.equal(state.getApproval(token).replyDelivered, true);
   }
 });
+
+test("a blocked chat cannot stop recovery of another saved reply on the same agent", async () => {
+  const { bridge, state, telegram, sent } = mirrorHarness({ configured: false });
+  for (const [chatId, userId] of [[99, 42], [88, 7]]) {
+    const clientNonce = `telegram:1:${chatId}:10`;
+    const messageId = `reply-${chatId}`;
+    await state.setPromptContext("chief", clientNonce, {
+      contextKey: clientNonce, clientNonce, origin: "telegram", chatId, userId, replyToMessageId: 10,
+      completionEntryId: messageId, completionReply: { messageId, text: `Reply for ${chatId}` },
+    });
+  }
+  const send = telegram.sendMessage;
+  const attempts = [];
+  telegram.sendMessage = async (chatId, ...args) => {
+    attempts.push(chatId);
+    if (chatId === 99) throw new Error("Telegram returned HTTP 403");
+    return send(chatId, ...args);
+  };
+
+  await assert.rejects(bridge.pollDesktopMirrorOnce(), /HTTP 403/);
+  await assert.rejects(bridge.pollDesktopMirrorOnce(), /HTTP 403/);
+
+  assert.deepEqual(attempts, [99, 88, 99]);
+  assert.deepEqual(sent.map(({ chatId, text }) => [chatId, text]), [[88, "Reply for 88"]]);
+  assert.deepEqual(state.listPromptContexts("chief").map(({ chatId }) => chatId), [99]);
+});

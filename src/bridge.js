@@ -572,20 +572,28 @@ export class Bridge {
       }
     }
     if (!this.mirrorEnabled()) {
+      let firstError;
       for (const recoveryAgentId of recoveryAgentIds) {
         const recoveryAgent = agents.find((candidate) => candidate.id === recoveryAgentId);
         if (!recoveryAgent) continue;
         for (const context of this.state.listPromptContexts?.(recoveryAgentId) ?? []) {
           const contextKey = context.contextKey ?? context.clientNonce;
-          await this.withAgentMirrorOwner(recoveryAgentId, () => this.deliverPromptContext(
-            recoveryAgent,
-            contextKey,
-            options,
-            undefined,
-            this.isMirrorConfigured(),
-          ));
+          try {
+            await this.withAgentMirrorOwner(recoveryAgentId, () => this.deliverPromptContext(
+              recoveryAgent,
+              contextKey,
+              options,
+              undefined,
+              this.isMirrorConfigured(),
+            ));
+          } catch (error) {
+            if (options.signal?.aborted || error.name === "AbortError") throw error;
+            firstError ??= error;
+          }
         }
       }
+      // Preserve polling backoff after giving the remaining chats a chance to recover.
+      if (firstError) throw firstError;
       return;
     }
     const recoveryErrors = new Map();
