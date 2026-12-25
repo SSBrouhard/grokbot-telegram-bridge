@@ -979,9 +979,30 @@ export class Bridge {
     });
   }
 
+  savedWidgetSender(agentId, contextKey, context) {
+    const token = ROUTINE_WIDGET_NONCE.exec(contextKey)?.[1];
+    if (!token || context.origin !== "telegram" || context.clientNonce !== contextKey) return;
+    const widget = this.state.getApproval(token);
+    if (widget?.type !== "routine-widget" || widget.submissionIntent !== true || widget.replyDelivered
+      || widget.agentId !== agentId || widget.clientNonce !== contextKey
+      || widget.chatId !== context.chatId || widget.messageId !== context.replyToMessageId
+      || !Number.isSafeInteger(widget.messageId) || !Number.isSafeInteger(widget.choiceIndex)
+      || routineWidgetNonce(token, widget.choiceIndex) !== contextKey
+      || !widget.selectedValue || widget.choices?.[widget.choiceIndex]?.value !== widget.selectedValue) return;
+    return widget.userId;
+  }
+
   async deliverPromptContext(agent, contextKey, options = {}, liveReply, advanceCursor = true) {
-    const context = this.state.getPromptContext?.(agent.id, contextKey);
+    let context = this.state.getPromptContext?.(agent.id, contextKey);
     if (!context) return;
+    // Older versions recorded the sender on the choice card only.
+    if (context.userId === undefined) {
+      const userId = this.savedWidgetSender(agent.id, contextKey, context);
+      if (Number.isSafeInteger(userId)) {
+        context = { ...context, userId };
+        await this.state.setPromptContext(agent.id, contextKey, context);
+      }
+    }
     const clientNonce = context.clientNonce ?? context.contextKey ?? contextKey;
     let entries = [];
     try {

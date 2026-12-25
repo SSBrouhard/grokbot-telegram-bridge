@@ -1255,3 +1255,50 @@ test("the background loop retries a failed direct reply without a configured mir
   assert.deepEqual(sent.map(({ chatId, text }) => [chatId, text]), [[88, "Finished."]]);
   assert.equal(state.promptContexts.size, 0);
 });
+
+test("an upgraded routine choice recovers its approval and reply only from the matching saved card", async () => {
+  const token = "abcdefghijklmnopqrstuvwx";
+  const clientNonce = `telegram:widget:${token}:0`;
+  for (const { enabled, card = {}, deliver } of [
+    { enabled: true, deliver: true },
+    { enabled: false, deliver: true },
+    { enabled: true, card: { messageId: 56 }, deliver: false },
+    { enabled: true, card: { userId: 7 }, deliver: false },
+    { enabled: true, card: { chatId: 88 }, deliver: false },
+    { enabled: true, card: { choiceIndex: 1 }, deliver: false },
+  ]) {
+    const { bridge, state, transcripts, grok, sent } = mirrorHarness({ enabled });
+    await state.setApproval(token, {
+      type: "routine-widget", agentId: "chief", entryId: "card", chatId: 99, userId: 42,
+      messageId: 55, choices: [{ label: "Continue", value: "Continue" }],
+      clientNonce, choiceIndex: 0, selectedValue: "Continue", submissionIntent: true,
+      submitted: true, accepted: true, ...card,
+    });
+    // Released versions saved the sender on the card but omitted it from the prompt.
+    await state.setPromptContext("chief", clientNonce, {
+      contextKey: clientNonce, clientNonce, origin: "telegram", chatId: 99,
+      replyToMessageId: 55, awaitingCompletion: false,
+    });
+    transcripts.get("chief").push({
+      id: "widget-prompt", kind: "message", clientNonce, message: { type: "text", content: "Continue" },
+    });
+    grok.waitForReply = async (_agentId, _nonce, options) => {
+      await options.onApproval?.({
+        id: "permission",
+        message: { type: "local-tool-permission", ask: { requestId: "request", action: "Read" } },
+      });
+      return { messageId: "final", text: "Routine finished." };
+    };
+
+    await bridge.pollDesktopMirrorOnce();
+
+    assert.equal(sent.length, deliver ? 2 : 0, JSON.stringify({ enabled, card }));
+    if (!deliver) continue;
+    assert.deepEqual(sent.map(({ chatId, options }) => [chatId, options.replyToMessageId]), [[99, 55], [99, 55]]);
+    const button = sent[0].options.inlineKeyboard[0][0];
+    assert.equal(button.text, "Approve once");
+    assert.equal(state.getApproval(button.callback_data.split(":")[1]).userId, 42);
+    assert.equal(sent[1].text, "Routine finished.");
+    assert.equal(state.getApproval(token).replyDelivered, true);
+  }
+});
