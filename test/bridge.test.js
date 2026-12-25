@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { UpdateDispatcher } from "../src/update-dispatcher.js";
 import { Bridge } from "../src/bridge.js";
 import { GrokClient } from "../src/grok-client.js";
 
@@ -393,4 +394,30 @@ test("maps a local permission approval to allow once", async () => {
     message: { message_id: 5, chat: { id: 99, type: "private" } },
   } });
   assert.deepEqual(resolved[0].slice(0, 4), ["chief", "entry", "request", true]);
+});
+
+test("does not reopen a resolved approval when Telegram confirmation fails", async () => {
+  for (const method of ["answerCallbackQuery", "sendMessage"]) {
+    const { bridge, grok, state } = makeHarness();
+    const token = "abcdefghijklmnopqrstuvwx";
+    await state.setApproval(token, {
+      type: "local-tool", agentId: "chief", entryId: "entry", requestId: "request",
+      chatId: 99, userId: 42, messageId: 5, expiresAt: Date.now() + 60_000,
+    });
+    const update = { callback_query: {
+      id: "callback", data: `gta:${token}:a`, from: { id: 42 },
+      message: { message_id: 5, chat: { id: 99, type: "private" } },
+    } };
+    grok.getPendingApproval = async () => ({ message: { type: "local-tool-permission" } });
+    let resolutions = 0;
+    grok.resolveLocalToolPermission = async () => { resolutions += 1; };
+    const original = bridge.telegram[method];
+    bridge.telegram[method] = async () => { throw new Error("offline"); };
+
+    await new UpdateDispatcher(bridge).dispatch(update);
+    assert.equal(state.getApproval(token), undefined);
+    bridge.telegram[method] = original;
+    await bridge.handleCallbackQuery(update);
+    assert.equal(resolutions, 1);
+  }
 });

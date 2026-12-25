@@ -1391,6 +1391,7 @@ export class Bridge {
       return;
     }
 
+    const approved = decision === "a";
     approval.resolving = true;
     await this.state.setApproval(token, approval);
     try {
@@ -1404,10 +1405,9 @@ export class Bridge {
         || (approval.type === "local-tool" && pending.message.type !== "local-tool-permission")) {
         await this.state.deleteApproval(token);
         await this.telegram.editMessageReplyMarkup(approval.chatId, approval.messageId, [], options).catch(() => {});
-        await this.telegram.answerCallbackQuery(callback.id, "This request is no longer pending.", options);
+        await this.telegram.answerCallbackQuery(callback.id, "This request is no longer pending.", options).catch(() => {});
         return;
       }
-      const approved = decision === "a";
       if (approval.type === "auto-review") {
         await this.grok.resolveAutoReviewApproval(
           approval.agentId,
@@ -1425,19 +1425,21 @@ export class Bridge {
           options,
         );
       }
-      await this.state.deleteApproval(token);
-      await this.telegram.editMessageReplyMarkup(approval.chatId, approval.messageId, [], options).catch(() => {});
-      await this.telegram.answerCallbackQuery(callback.id, approved ? "Approved once." : "Denied.", options);
-      await this.telegram.sendMessage(
-        approval.chatId,
-        approved ? "✅ Approved once. Grok is continuing." : "❌ Denied. Grok was not authorized to perform that action.",
-        { ...options, replyToMessageId: approval.messageId },
-      );
     } catch (error) {
       approval.resolving = false;
       await this.state.setApproval(token, approval);
       throw error;
     }
+    // Grok has applied the decision. A failed notification must never rearm the button.
+    await this.state.deleteApproval(token);
+    await this.telegram.editMessageReplyMarkup(approval.chatId, approval.messageId, [], options).catch(() => {});
+    await this.telegram.answerCallbackQuery(callback.id, approved ? "Approved once." : "Denied.", options)
+      .catch(() => {});
+    await this.telegram.sendMessage(
+      approval.chatId,
+      approved ? "✅ Approved once. Grok is continuing." : "❌ Denied. Grok was not authorized to perform that action.",
+      { ...options, replyToMessageId: approval.messageId },
+    ).catch(() => {});
   }
 
   async handleCallbackError(update, options = {}) {
