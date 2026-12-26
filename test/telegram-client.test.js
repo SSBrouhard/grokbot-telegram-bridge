@@ -54,3 +54,39 @@ test("splits long replies within Telegram's text limit", async () => {
   assert.deepEqual(bodies.map((body) => body.text.length), [4_000, 4_000, 1]);
   assert.ok(bodies.every((body) => body.chat_id === 99));
 });
+
+test("keeps Unicode code points intact at message and caption limits", async () => {
+  const texts = [];
+  const client = new TelegramClient("token", {
+    fetchImpl: async (_url, { body }) => {
+      const text = body instanceof FormData ? body.get("caption") : JSON.parse(body).text;
+      texts.push(Buffer.from(text).toString());
+      return { ok: true, json: async () => ({ ok: true, result: {} }) };
+    },
+  });
+  const message = "x".repeat(3_999) + "🧭" + "y".repeat(4_100);
+  await client.sendMessage(99, message);
+  assert.equal(texts.join("") === message, true);
+  assert.deepEqual(client.splitMessage(message), texts);
+  assert.ok(texts.every((part) => part.length <= 4_000));
+  const caption = "x".repeat(1_023);
+  await client.sendAttachment(99, { bytes: new Uint8Array([1]), caption: caption + "🧭" });
+  assert.equal(texts.at(-1), caption);
+});
+
+test("shows literal approval text without interpreting command syntax as Markdown", async () => {
+  const requests = [];
+  const client = new TelegramClient("token", {
+    fetchImpl: async (_url, options) => {
+      requests.push(JSON.parse(options.body));
+      return { ok: true, json: async () => ({ ok: true, result: { message_id: 7 } }) };
+    },
+  });
+  const text = "Command:\nls **/*.js _staging_";
+  await client.sendMessage(99, text, {
+    inlineKeyboard: [[{ text: "Approve once", callback_data: "gta:opaque:a" }]],
+  });
+  assert.equal(requests[0].text, text);
+  assert.equal(requests[0].parse_mode, undefined);
+  assert.equal(requests.length, 1);
+});

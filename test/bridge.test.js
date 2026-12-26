@@ -1,6 +1,11 @@
+import { JsonStateStore } from "../src/state.js";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { mkdtemp, rm } from "node:fs/promises";
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { UpdateDispatcher } from "../src/update-dispatcher.js";
 import { Bridge } from "../src/bridge.js";
 import { GrokClient } from "../src/grok-client.js";
 
@@ -393,4 +398,93 @@ test("maps a local permission approval to allow once", async () => {
     message: { message_id: 5, chat: { id: 99, type: "private" } },
   } });
   assert.deepEqual(resolved[0].slice(0, 4), ["chief", "entry", "request", true]);
+});
+
+test("does not reopen a resolved approval when Telegram confirmation fails", async () => {
+  for (const method of ["answerCallbackQuery", "sendMessage"]) {
+    const { bridge, grok, state } = makeHarness();
+    const token = "abcdefghijklmnopqrstuvwx";
+    await state.setApproval(token, {
+      type: "local-tool", agentId: "chief", entryId: "entry", requestId: "request",
+      chatId: 99, userId: 42, messageId: 5, expiresAt: Date.now() + 60_000,
+    });
+    const update = { callback_query: {
+      id: "callback", data: `gta:${token}:a`, from: { id: 42 },
+      message: { message_id: 5, chat: { id: 99, type: "private" } },
+    } };
+    grok.getPendingApproval = async () => ({ message: { type: "local-tool-permission" } });
+    let resolutions = 0;
+    grok.resolveLocalToolPermission = async () => { resolutions += 1; };
+    const original = bridge.telegram[method];
+    bridge.telegram[method] = async () => { throw new Error("offline"); };
+
+    await new UpdateDispatcher(bridge).dispatch(update);
+    assert.equal(state.getApproval(token), undefined);
+    bridge.telegram[method] = original;
+    await bridge.handleCallbackQuery(update);
+    assert.equal(resolutions, 1);
+  }
+});
+
+test("a replay after restart delivers one reply without resubmitting to the newly selected agent", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "replay-"));
+  t.after(() => rm(dir, { recursive: true }));
+  const { bridge, grok, prompts, waits, sent, sentOptions } = makeHarness();
+  const filename = join(dir, "state.json");
+  const request = update("Question", { message_id: 70 });
+  bridge.state = new JsonStateStore(filename);
+  await bridge.state.load();
+  const waitForReply = grok.waitForReply;
+  grok.waitForReply = async () => { throw new DOMException("Stopped", "AbortError"); };
+  await assert.rejects(bridge.handleUpdate(request), { name: "AbortError" });
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(sent, []);
+
+  bridge.state = new JsonStateStore(filename);
+  await bridge.state.load();
+  await bridge.state.setAgent(99, "research");
+  grok.waitForReply = waitForReply;
+  await bridge.handleUpdate(request);
+  assert.equal(prompts.length, 1);
+  assert.deepEqual(sent, [{ chatId: 99, text: "Finished." }]);
+  assert.equal(sentOptions[0].replyToMessageId, 70);
+  assert.deepEqual(waits[0].slice(0, 2), ["chief", "telegram:10:99:70"]);
+
+  bridge.state = new JsonStateStore(filename);
+  await bridge.state.load();
+  await bridge.handleUpdate(request);
+  await bridge.state.setPromptContext("chief", "telegram:11:99:70", {
+    origin: "telegram", chatId: 99, userId: 42, awaitingCompletion: true,
+  });
+  await bridge.handleUpdate({ ...request, update_id: 11 });
+  assert.equal(prompts.length, 1);
+  assert.equal(waits.length, 1);
+  assert.equal(sent.length, 1);
+
+  await bridge.handleUpdate({ ...request, update_id: 12 });
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts.at(-1)[0], "research");
+});
+
+test("a replay can supply a missing sender but cannot replace a different allowed sender", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "replay-"));
+  t.after(() => rm(dir, { recursive: true }));
+  const { bridge, prompts, waits, sent } = makeHarness();
+  bridge.allowedUserIds.add(7);
+  bridge.state = new JsonStateStore(join(dir, "state.json"));
+  await bridge.state.load();
+  const clientNonce = "telegram:10:99:70";
+  await bridge.state.setPromptContext("chief", clientNonce, {
+    clientNonce, origin: "telegram", chatId: 99, userId: 7, replyToMessageId: 70,
+  });
+  await bridge.handleUpdate(update("Question", { message_id: 70 }));
+  assert.equal(bridge.state.getPromptContext("chief", clientNonce).userId, 7);
+  assert.deepEqual([prompts.length, waits.length, sent.length], [0, 0, 0]);
+
+  await bridge.state.setPromptContext("chief", clientNonce, {
+    clientNonce, origin: "telegram", chatId: 99, replyToMessageId: 70,
+  });
+  await bridge.handleUpdate(update("Question", { message_id: 70 }));
+  assert.equal(prompts.length, 0);
+  assert.deepEqual(sent, [{ chatId: 99, text: "Finished." }]);
 });

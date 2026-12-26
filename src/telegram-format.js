@@ -1,3 +1,10 @@
+// Telegram limits are enforced conservatively in UTF-16 units. Keep pairs together.
+export function telegramSlice(text, limit, start = 0) {
+  const end = start + limit;
+  const splitsPair = text.codePointAt(end - 1) > 0xffff;
+  return text.slice(start, splitsPair ? end - 1 : end);
+}
+
 function escapeHtml(value) {
   return value
     .replaceAll("&", "&amp;")

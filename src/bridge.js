@@ -1,3 +1,4 @@
+import { telegramSlice } from "./telegram-format.js";
 import { randomBytes } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { isTopLevelPromptEntry } from "./grok-client.js";
@@ -74,7 +75,7 @@ function telegramSafeRoutineWidget(entry) {
     if (typeof option?.label !== "string" || !option.label.trim()) return undefined;
     if (typeof option?.value !== "string" || !option.value.trim()) return undefined;
     choices.push({
-      label: option.label.trim().slice(0, 64),
+      label: telegramSlice(option.label.trim(), 64),
       value: option.value,
     });
   }
@@ -208,6 +209,16 @@ export class Bridge {
     return this.isAuthorized({ chat: callback?.message?.chat, from: callback?.from });
   }
 
+  isAuthorizedDestination(context) {
+    if (!this.allowedChatIds.has(context.chatId) || !this.allowedUserIds.has(context.userId)) {
+      return false;
+    }
+    if (context.origin === "desktop" || ROUTINE_WIDGET_NONCE.test(context.clientNonce)) {
+      return context.chatId === this.mirrorChatId && context.userId === this.mirrorUserId;
+    }
+    return context.origin === "telegram";
+  }
+
   resolveAgent(chatId, agents) {
     const selectedId = this.state.getAgent(chatId);
     if (selectedId) {
@@ -326,6 +337,18 @@ export class Bridge {
     const message = update?.message;
     if (!this.isAuthorized(message)) return;
     const chatId = message.chat.id;
+    const clientNonce = `telegram:${update.update_id}:${chatId}:${message.message_id ?? 0}`;
+    const recorded = this.state.findRecordedPrompt?.(clientNonce);
+    if (recorded) {
+      const { agentId, context } = recorded;
+      if (!context || context.awaitingCompletion || context.completionEntryId) return;
+      if (context.origin !== "telegram" || context.chatId !== chatId
+        || (context.userId !== undefined && context.userId !== message.from.id)
+        || (context.replyToMessageId !== undefined && context.replyToMessageId !== message.message_id)
+        || (context.contextKey !== undefined && context.contextKey !== clientNonce)
+        || (context.clientNonce !== undefined && context.clientNonce !== clientNonce)) return;
+      return this.finishTelegramPrompt({ id: agentId }, clientNonce, message, options, context);
+    }
     const incomingAttachments = messageAttachments(message);
     const messageText = typeof message.text === "string" ? message.text : message.caption;
     if ((!messageText || !messageText.trim()) && incomingAttachments.length === 0) {
@@ -497,17 +520,23 @@ export class Bridge {
       attachmentPaths.push(await this.grok.uploadAttachment(agent.id, filename, downloaded.bytes, options));
       attachmentNames.push(filename);
     }
-    const clientNonce = `telegram:${update.update_id}:${chatId}:${message.message_id ?? 0}`;
     await this.grok.sendPrompt(agent.id, text, clientNonce, {
       ...options,
       attachmentPaths,
       attachmentNames,
       richText,
     });
+    await this.finishTelegramPrompt(agent, clientNonce, message, options);
+  }
+
+  async finishTelegramPrompt(agent, clientNonce, message, options, saved = {}) {
+    const chatId = message.chat.id;
     await this.state.setPromptContext(agent.id, clientNonce, {
+      ...saved,
       contextKey: clientNonce,
       clientNonce,
       origin: "telegram",
+      userId: message.from.id,
       chatId,
       replyToMessageId: message.message_id,
       awaitingCompletion: true,
@@ -520,6 +549,10 @@ export class Bridge {
         replyToMessageId: message.message_id,
       }),
     }, this.mirrorEnabled() && chatId === this.mirrorChatId);
+    if (!agent.name && this.isMirrorConfigured()) {
+      const agents = await this.grok.listAgents(options);
+      agent = agents.find((candidate) => candidate.id === agent.id) ?? { id: agent.id, name: "Grok" };
+    }
     await this.deliverPromptContextThroughOwner(agent, clientNonce, options);
     await this.telegram.setMessageReaction?.(chatId, message.message_id, "✅", options).catch(() => {});
   }
@@ -539,20 +572,28 @@ export class Bridge {
       }
     }
     if (!this.mirrorEnabled()) {
+      let firstError;
       for (const recoveryAgentId of recoveryAgentIds) {
         const recoveryAgent = agents.find((candidate) => candidate.id === recoveryAgentId);
         if (!recoveryAgent) continue;
         for (const context of this.state.listPromptContexts?.(recoveryAgentId) ?? []) {
           const contextKey = context.contextKey ?? context.clientNonce;
-          await this.withAgentMirrorOwner(recoveryAgentId, () => this.deliverPromptContext(
-            recoveryAgent,
-            contextKey,
-            options,
-            undefined,
-            this.isMirrorConfigured(),
-          ));
+          try {
+            await this.withAgentMirrorOwner(recoveryAgentId, () => this.deliverPromptContext(
+              recoveryAgent,
+              contextKey,
+              options,
+              undefined,
+              this.isMirrorConfigured(),
+            ));
+          } catch (error) {
+            if (options.signal?.aborted || error.name === "AbortError") throw error;
+            firstError ??= error;
+          }
         }
       }
+      // Preserve polling backoff after giving the remaining chats a chance to recover.
+      if (firstError) throw firstError;
       return;
     }
     const recoveryErrors = new Map();
@@ -726,6 +767,7 @@ export class Bridge {
       clientNonce,
       promptEntryId: promptEntry.id,
       origin: "desktop",
+      userId: this.mirrorUserId,
       chatId: this.mirrorChatId,
       replyToMessageId: mirroredPrompt.message_id,
       awaitingCompletion: true,
@@ -751,11 +793,14 @@ export class Bridge {
   }
 
   async runDesktopMirror(options = {}) {
-    if (!this.isMirrorConfigured()) return;
     let consecutiveFailures = 0;
     while (!options.signal?.aborted) {
       try {
-        await this.pollDesktopMirrorOnce(options);
+        // Without a mirror, only proven completions can be delivered. Stay local while idle.
+        if (this.isMirrorConfigured() || this.state.listPromptContextAgentIds().some((agentId) =>
+          this.state.listPromptContexts(agentId).some((context) => context.completionEntryId))) {
+          await this.pollDesktopMirrorOnce(options);
+        }
         consecutiveFailures = 0;
       } catch (error) {
         if (options.signal?.aborted || error.name === "AbortError") break;
@@ -871,11 +916,11 @@ export class Bridge {
           ? "Grok produced an update that Telegram cannot render safely. Open Grok Bot to view it."
           : undefined;
       const deliveryKey = `prompt:${agent.id}:${promptEntry.id}:${entry.id}`;
-      const canDeliver = provenReply || this.isMirrorConfigured();
+      const canDeliver = provenReply ? this.isAuthorizedDestination(context) : this.isMirrorConfigured();
       if (!alreadyDelivered && canDeliver) {
         await this.deliverTelegramParts({
           deliveryKey,
-          chatId: provenReply ? context.chatId ?? this.mirrorChatId : this.mirrorChatId,
+          chatId: provenReply ? context.chatId : this.mirrorChatId,
           agentId: agent.id,
           text,
           attachments: reply.attachments,
@@ -888,7 +933,11 @@ export class Bridge {
         await this.state.deleteDeliveryProgress?.(deliveryKey);
         delivered += 1;
       }
-      if (advanceCursor && canDeliver) await this.state.setMirrorCursor(agent.id, entry.id);
+      // Retire a revoked destination without forwarding its reply as a new mirror update.
+      if (provenReply && !canDeliver && this.state.getDeliveryProgress?.(deliveryKey)) {
+        await this.state.deleteDeliveryProgress(deliveryKey);
+      }
+      if (advanceCursor && (canDeliver || provenReply)) await this.state.setMirrorCursor(agent.id, entry.id);
       if (entry.id === context.completionEntryId) {
         await this.retirePromptTurn(agent.id, contextKey, entry.id);
         break;
@@ -938,9 +987,30 @@ export class Bridge {
     });
   }
 
+  savedWidgetSender(agentId, contextKey, context) {
+    const token = ROUTINE_WIDGET_NONCE.exec(contextKey)?.[1];
+    if (!token || context.origin !== "telegram" || context.clientNonce !== contextKey) return;
+    const widget = this.state.getApproval(token);
+    if (widget?.type !== "routine-widget" || widget.submissionIntent !== true || widget.replyDelivered
+      || widget.agentId !== agentId || widget.clientNonce !== contextKey
+      || widget.chatId !== context.chatId || widget.messageId !== context.replyToMessageId
+      || !Number.isSafeInteger(widget.messageId) || !Number.isSafeInteger(widget.choiceIndex)
+      || routineWidgetNonce(token, widget.choiceIndex) !== contextKey
+      || !widget.selectedValue || widget.choices?.[widget.choiceIndex]?.value !== widget.selectedValue) return;
+    return widget.userId;
+  }
+
   async deliverPromptContext(agent, contextKey, options = {}, liveReply, advanceCursor = true) {
-    const context = this.state.getPromptContext?.(agent.id, contextKey);
+    let context = this.state.getPromptContext?.(agent.id, contextKey);
     if (!context) return;
+    // Older versions recorded the sender on the choice card only.
+    if (context.userId === undefined) {
+      const userId = this.savedWidgetSender(agent.id, contextKey, context);
+      if (Number.isSafeInteger(userId)) {
+        context = { ...context, userId };
+        await this.state.setPromptContext(agent.id, contextKey, context);
+      }
+    }
     const clientNonce = context.clientNonce ?? context.contextKey ?? contextKey;
     let entries = [];
     try {
@@ -975,11 +1045,11 @@ export class Bridge {
       await this.waitForOwnedReply(agent.id, clientNonce, {
         ...options,
         promptEntryId: context.promptEntryId ?? promptEntry.id,
-        onApproval: (entry) => this.sendApproval(context.chatId ?? this.mirrorChatId, agent.id, entry, {
+        onApproval: this.isAuthorizedDestination(context) ? (entry) => this.sendApproval(context.chatId, agent.id, entry, {
           ...options,
           approvalUserId: this.mirrorUserId,
           replyToMessageId: context.replyToMessageId,
-        }),
+        }) : undefined,
       }, advanceCursor && this.mirrorEnabled(), contextKey);
     }
     const completed = this.state.getPromptContext?.(agent.id, contextKey) ?? context;
@@ -1184,6 +1254,7 @@ export class Bridge {
           clientNonce: widget.clientNonce,
           promptEntryId: promptEntry.id,
           origin: "telegram",
+          userId: widget.userId,
           chatId: widget.chatId,
           replyToMessageId: widget.messageId,
           awaitingCompletion: false,
@@ -1202,6 +1273,7 @@ export class Bridge {
         contextKey: widget.clientNonce,
         clientNonce: widget.clientNonce,
         origin: "telegram",
+        userId: widget.userId,
         chatId: widget.chatId,
         replyToMessageId: widget.messageId,
         awaitingCompletion: true,
@@ -1373,6 +1445,7 @@ export class Bridge {
       return;
     }
 
+    const approved = decision === "a";
     approval.resolving = true;
     await this.state.setApproval(token, approval);
     try {
@@ -1386,10 +1459,9 @@ export class Bridge {
         || (approval.type === "local-tool" && pending.message.type !== "local-tool-permission")) {
         await this.state.deleteApproval(token);
         await this.telegram.editMessageReplyMarkup(approval.chatId, approval.messageId, [], options).catch(() => {});
-        await this.telegram.answerCallbackQuery(callback.id, "This request is no longer pending.", options);
+        await this.telegram.answerCallbackQuery(callback.id, "This request is no longer pending.", options).catch(() => {});
         return;
       }
-      const approved = decision === "a";
       if (approval.type === "auto-review") {
         await this.grok.resolveAutoReviewApproval(
           approval.agentId,
@@ -1407,19 +1479,21 @@ export class Bridge {
           options,
         );
       }
-      await this.state.deleteApproval(token);
-      await this.telegram.editMessageReplyMarkup(approval.chatId, approval.messageId, [], options).catch(() => {});
-      await this.telegram.answerCallbackQuery(callback.id, approved ? "Approved once." : "Denied.", options);
-      await this.telegram.sendMessage(
-        approval.chatId,
-        approved ? "✅ Approved once. Grok is continuing." : "❌ Denied. Grok was not authorized to perform that action.",
-        { ...options, replyToMessageId: approval.messageId },
-      );
     } catch (error) {
       approval.resolving = false;
       await this.state.setApproval(token, approval);
       throw error;
     }
+    // Grok has applied the decision. A failed notification must never rearm the button.
+    await this.state.deleteApproval(token);
+    await this.telegram.editMessageReplyMarkup(approval.chatId, approval.messageId, [], options).catch(() => {});
+    await this.telegram.answerCallbackQuery(callback.id, approved ? "Approved once." : "Denied.", options)
+      .catch(() => {});
+    await this.telegram.sendMessage(
+      approval.chatId,
+      approved ? "✅ Approved once. Grok is continuing." : "❌ Denied. Grok was not authorized to perform that action.",
+      { ...options, replyToMessageId: approval.messageId },
+    ).catch(() => {});
   }
 
   async handleCallbackError(update, options = {}) {

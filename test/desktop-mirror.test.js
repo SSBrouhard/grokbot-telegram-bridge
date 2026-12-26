@@ -1178,3 +1178,153 @@ test("routes ambiguous prompt output only to the configured mirror", async () =>
   assert.match(harness.sent[0].text, /^Grok update/);
   assert.equal(harness.sent[0].options.replyToMessageId, undefined);
 });
+
+test("rechecks both allowlists before resuming an interrupted Telegram reply", async () => {
+  for (const revoke of ["user", "chat", "legacy", "neither"]) {
+    const { bridge, telegram, grok, state, sent } = mirrorHarness({ configured: false });
+    grok.sendPrompt = async () => {};
+    const send = telegram.sendMessage;
+    telegram.sendMessage = async () => { throw new Error("offline"); };
+    await assert.rejects(bridge.handleUpdate(command("Question", 7, 88)), /offline/);
+    telegram.sendMessage = send;
+    if (revoke === "user") bridge.allowedUserIds.delete(7);
+    if (revoke === "chat") bridge.allowedChatIds.delete(88);
+    if (revoke === "legacy") delete state.getPromptContext("chief", "telegram:1:88:10").userId;
+
+    await bridge.pollDesktopMirrorOnce();
+
+    assert.deepEqual(sent.map(({ chatId }) => chatId), revoke === "neither" ? [88] : [], revoke);
+    assert.equal(state.promptContexts.size, 0);
+    assert.equal(state.deliveries.size, 0);
+  }
+});
+
+test("a changed mirror pair cannot resume approval cards or replies for the old pair", async () => {
+  const { bridge, grok, state, transcripts, sent } = mirrorHarness();
+  const token = "abcdefghijklmnopqrstuvwx";
+  const clientNonce = `telegram:widget:${token}:0`;
+  await state.setApproval(token, {
+    type: "routine-widget", agentId: "chief", entryId: "choice", chatId: 88, userId: 7,
+    messageId: 55, submissionIntent: true, clientNonce, expiresAt: Date.now() + 60_000,
+  });
+  transcripts.get("chief").push({
+    id: "widget-prompt", kind: "message", clientNonce, message: { type: "text", content: "Continue" },
+  });
+  grok.waitForReply = async (_agentId, _nonce, options) => {
+    await options.onApproval?.({
+      id: "permission",
+      message: { type: "local-tool-permission", ask: { requestId: "request", action: "Read" } },
+    });
+    return { messageId: "final", text: "Old pair reply" };
+  };
+
+  await bridge.pollDesktopMirrorOnce();
+
+  assert.deepEqual(sent, []);
+  assert.equal(state.getMirrorCursor("chief").entryId, "final");
+  assert.equal(state.getApproval(token).replyDelivered, true);
+});
+
+test("does not split a Unicode character at a button label limit", async () => {
+  const harness = mirrorHarness();
+  const entry = safeRoutineWidget();
+  const prefix = "a".repeat(63);
+  entry.message.widget.options[0].label = prefix + "🧭";
+  harness.transcripts.get("chief").push(entry);
+  await harness.bridge.pollDesktopMirrorOnce();
+  assert.equal(harness.sent[0].options.inlineKeyboard[0][0].text, prefix);
+});
+
+test("the background loop retries a failed direct reply without a configured mirror", async () => {
+  const { bridge, grok, telegram, sent, state } = mirrorHarness({ configured: false });
+  const controller = new AbortController();
+  const send = telegram.sendMessage;
+  grok.sendPrompt = async () => {};
+  telegram.sendMessage = async () => { throw new Error("offline"); };
+  await assert.rejects(bridge.handleUpdate(command("Question", 7, 88)), /offline/);
+  telegram.sendMessage = async (...args) => {
+    controller.abort();
+    return send(...args);
+  };
+  const timer = setTimeout(() => controller.abort(), 1_000);
+  try {
+    await bridge.runDesktopMirror({ signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+  assert.deepEqual(sent.map(({ chatId, text }) => [chatId, text]), [[88, "Finished."]]);
+  assert.equal(state.promptContexts.size, 0);
+});
+
+test("an upgraded routine choice recovers its approval and reply only from the matching saved card", async () => {
+  const token = "abcdefghijklmnopqrstuvwx";
+  const clientNonce = `telegram:widget:${token}:0`;
+  for (const { enabled, card = {}, deliver } of [
+    { enabled: true, deliver: true },
+    { enabled: false, deliver: true },
+    { enabled: true, card: { messageId: 56 }, deliver: false },
+    { enabled: true, card: { userId: 7 }, deliver: false },
+    { enabled: true, card: { chatId: 88 }, deliver: false },
+    { enabled: true, card: { choiceIndex: 1 }, deliver: false },
+  ]) {
+    const { bridge, state, transcripts, grok, sent } = mirrorHarness({ enabled });
+    await state.setApproval(token, {
+      type: "routine-widget", agentId: "chief", entryId: "card", chatId: 99, userId: 42,
+      messageId: 55, choices: [{ label: "Continue", value: "Continue" }],
+      clientNonce, choiceIndex: 0, selectedValue: "Continue", submissionIntent: true,
+      submitted: true, accepted: true, ...card,
+    });
+    // Released versions saved the sender on the card but omitted it from the prompt.
+    await state.setPromptContext("chief", clientNonce, {
+      contextKey: clientNonce, clientNonce, origin: "telegram", chatId: 99,
+      replyToMessageId: 55, awaitingCompletion: false,
+    });
+    transcripts.get("chief").push({
+      id: "widget-prompt", kind: "message", clientNonce, message: { type: "text", content: "Continue" },
+    });
+    grok.waitForReply = async (_agentId, _nonce, options) => {
+      await options.onApproval?.({
+        id: "permission",
+        message: { type: "local-tool-permission", ask: { requestId: "request", action: "Read" } },
+      });
+      return { messageId: "final", text: "Routine finished." };
+    };
+
+    await bridge.pollDesktopMirrorOnce();
+
+    assert.equal(sent.length, deliver ? 2 : 0, JSON.stringify({ enabled, card }));
+    if (!deliver) continue;
+    assert.deepEqual(sent.map(({ chatId, options }) => [chatId, options.replyToMessageId]), [[99, 55], [99, 55]]);
+    const button = sent[0].options.inlineKeyboard[0][0];
+    assert.equal(button.text, "Approve once");
+    assert.equal(state.getApproval(button.callback_data.split(":")[1]).userId, 42);
+    assert.equal(sent[1].text, "Routine finished.");
+    assert.equal(state.getApproval(token).replyDelivered, true);
+  }
+});
+
+test("a blocked chat cannot stop recovery of another saved reply on the same agent", async () => {
+  const { bridge, state, telegram, sent } = mirrorHarness({ configured: false });
+  for (const [chatId, userId] of [[99, 42], [88, 7]]) {
+    const clientNonce = `telegram:1:${chatId}:10`;
+    const messageId = `reply-${chatId}`;
+    await state.setPromptContext("chief", clientNonce, {
+      contextKey: clientNonce, clientNonce, origin: "telegram", chatId, userId, replyToMessageId: 10,
+      completionEntryId: messageId, completionReply: { messageId, text: `Reply for ${chatId}` },
+    });
+  }
+  const send = telegram.sendMessage;
+  const attempts = [];
+  telegram.sendMessage = async (chatId, ...args) => {
+    attempts.push(chatId);
+    if (chatId === 99) throw new Error("Telegram returned HTTP 403");
+    return send(chatId, ...args);
+  };
+
+  await assert.rejects(bridge.pollDesktopMirrorOnce(), /HTTP 403/);
+  await assert.rejects(bridge.pollDesktopMirrorOnce(), /HTTP 403/);
+
+  assert.deepEqual(attempts, [99, 88, 99]);
+  assert.deepEqual(sent.map(({ chatId, text }) => [chatId, text]), [[88, "Reply for 88"]]);
+  assert.deepEqual(state.listPromptContexts("chief").map(({ chatId }) => chatId), [99]);
+});
